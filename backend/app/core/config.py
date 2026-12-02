@@ -31,6 +31,17 @@ class Settings(BaseSettings):
         "postgresql+psycopg2://flowmind:flowmind_secret@localhost:5432/flowmind_db"
     )
 
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def normalize_database_url(cls, v: str) -> str:
+        if isinstance(v, str):
+            v = v.strip()
+            if v.startswith("postgres://"):
+                return "postgresql+psycopg2://" + v[len("postgres://"):]
+            if v.startswith("postgresql://"):
+                return "postgresql+psycopg2://" + v[len("postgresql://"):]
+        return v
+
     # ── Security ───────────────────────────────────────────
     SECRET_KEY: str = "dev_secret_key_change_in_production_min_32_characters"
     ALGORITHM: str = "HS256"
@@ -57,6 +68,13 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "uploads"
     MAX_UPLOAD_SIZE_MB: int = 50
 
+    # ── LLM / AI Assistant ─────────────────────────────────
+    # Provider: "ollama" (local/self-hosted Ollama) or "openai_compatible" (Groq, OpenAI, Together, etc.)
+    LLM_PROVIDER: str = "ollama"
+    LLM_API_BASE_URL: str = ""
+    LLM_API_KEY: str = ""
+    LLM_MODEL: str = ""
+
     OLLAMA_HOST: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen3:8b"
     OLLAMA_TIMEOUT_SECONDS: float = 120.0
@@ -64,6 +82,10 @@ class Settings(BaseSettings):
     @property
     def is_development(self) -> bool:
         return self.APP_ENV.lower() == "development"
+
+    @property
+    def effective_llm_model(self) -> str:
+        return self.LLM_MODEL.strip() or self.OLLAMA_MODEL
 
 
 settings = Settings()

@@ -119,7 +119,7 @@ def _generate_response(
             baselines,
             recommendations,
         )
-        generation_model = settings.OLLAMA_MODEL
+        generation_model = settings.effective_llm_model
     except AssistantGenerationError as exc:
         logger.warning("Could not generate grounded assistant narrative: %s", exc)
         answer = (

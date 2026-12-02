@@ -17,8 +17,13 @@ load_dotenv()
 # Alembic Config object (alembic.ini)
 config = context.config
 
-# Override sqlalchemy.url from environment
-config.set_main_option("sqlalchemy.url", os.environ.get("DATABASE_URL", "sqlite:///./flowmind.db"))
+# Override sqlalchemy.url from environment (normalize postgres:// for SQLAlchemy 2.0)
+_db_url = os.environ.get("DATABASE_URL", "sqlite:///./flowmind.db").strip()
+if _db_url.startswith("postgres://"):
+    _db_url = "postgresql+psycopg2://" + _db_url[len("postgres://"):]
+elif _db_url.startswith("postgresql://"):
+    _db_url = "postgresql+psycopg2://" + _db_url[len("postgresql://"):]
+config.set_main_option("sqlalchemy.url", _db_url)
 
 # Logging
 if config.config_file_name is not None:

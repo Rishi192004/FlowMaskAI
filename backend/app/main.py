@@ -47,19 +47,30 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # ── Correlation-ID middleware ──────────────────────────
+    # ── Security headers & Correlation-ID middleware ────────
     @app.middleware("http")
     async def correlation_id_middleware(request: Request, call_next):
         req_id = request.headers.get("X-Request-ID", str(uuid.uuid4())[:8])
         token = request_id_ctx.set(req_id)
         response = await call_next(request)
         response.headers["X-Request-ID"] = req_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         request_id_ctx.reset(token)
         return response
 
     # ── Startup / Shutdown ────────────────────────────────
     @app.on_event("startup")
     async def on_startup() -> None:
+        if (
+            not settings.is_development
+            and settings.SECRET_KEY.startswith("dev_secret_key")
+        ):
+            logger.warning(
+                "Using default SECRET_KEY in non-development environment; set a strong SECRET_KEY."
+            )
         logger.info(
             "FlowMind API starting",
             extra={"version": settings.APP_VERSION, "env": settings.APP_ENV},
@@ -71,8 +82,22 @@ def create_app() -> FastAPI:
 
     # ── Routers ───────────────────────────────────────────
     app.include_router(api_router)
-    # Also mount report and data routers at the frontend's /api paths.
-    from app.api.v1.endpoints import ai, analytics, conformance, datasets, process, reports
+    # Also mount routers at the frontend's /api paths and root /health for PaaS probes.
+    from app.api.v1.endpoints import (
+        ai,
+        analytics,
+        auth,
+        conformance,
+        datasets,
+        health,
+        process,
+        projects,
+        reports,
+    )
+    app.include_router(health.router)
+    app.include_router(health.router, prefix="/api")
+    app.include_router(auth.router, prefix="/api")
+    app.include_router(projects.router, prefix="/api")
     app.include_router(datasets.router, prefix="/api")
     app.include_router(analytics.router, prefix="/api")
     app.include_router(process.router, prefix="/api")

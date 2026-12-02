@@ -19,10 +19,27 @@ export class ApiError extends Error {
   }
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
+export const ACCESS_TOKEN_KEY = 'flowmind_access_token';
+export const REFRESH_TOKEN_KEY = 'flowmind_refresh_token';
+
+function buildApiUrl(endpoint: string): string {
+  if (endpoint.startsWith('http')) {
+    return endpoint;
+  }
+  const normalized = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  return `${RAW_API_BASE}${normalized}`;
+}
+
+function getAuthHeader(): Record<string, string> {
+  const token = typeof window !== 'undefined' ? window.localStorage.getItem(ACCESS_TOKEN_KEY) : null;
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 export async function apiClient<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
   const { params, headers, ...restOptions } = options;
 
-  let url = endpoint.startsWith('http') ? endpoint : `/api${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  let url = buildApiUrl(endpoint);
 
   if (params) {
     const searchParams = new URLSearchParams();
@@ -40,6 +57,7 @@ export async function apiClient<T>(endpoint: string, options: RequestOptions = {
   const response = await fetch(url, {
     headers: {
       'Accept': 'application/json',
+      ...getAuthHeader(),
       ...headers,
     },
     ...restOptions,
@@ -77,9 +95,10 @@ export async function apiDownload(
   endpoint: string,
   params: Record<string, string | number | undefined>,
 ): Promise<ApiDownload> {
+  const built = buildApiUrl(endpoint);
   const url = new URL(
-    endpoint.startsWith('http') ? endpoint : `/api${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`,
-    window.location.origin,
+    built,
+    built.startsWith('http') ? undefined : window.location.origin,
   );
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== '') {
@@ -87,7 +106,12 @@ export async function apiDownload(
     }
   });
 
-  const response = await fetch(url, { headers: { Accept: '*/*' } });
+  const response = await fetch(url, {
+    headers: {
+      Accept: '*/*',
+      ...getAuthHeader(),
+    },
+  });
   if (!response.ok) {
     let errorMessage = `HTTP Error ${response.status}: ${response.statusText}`;
     try {

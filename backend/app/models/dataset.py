@@ -78,7 +78,9 @@ class RawEvent(Base):
     """
     __tablename__ = "raw_events"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         GUID(), ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False, index=True
     )
@@ -101,7 +103,9 @@ class CleanedEvent(Base):
     """
     __tablename__ = "cleaned_events"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         GUID(), ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False, index=True
     )
@@ -170,7 +174,9 @@ class DataQualityIssue(Base):
     """
     __tablename__ = "data_quality_issues"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         GUID(), ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False, index=True
     )

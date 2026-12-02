@@ -81,6 +81,12 @@ def upload_dataset(
     if file_size == 0:
         dest_path.unlink(missing_ok=True)
         raise ValidationError("Uploaded CSV file is empty.")
+    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    if file_size > max_bytes:
+        dest_path.unlink(missing_ok=True)
+        raise ValidationError(
+            f"Uploaded CSV exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB."
+        )
 
     # Step 1: Detect delimiter and sample preview
     try:

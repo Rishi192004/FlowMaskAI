@@ -227,3 +227,767 @@ Interview accuracy notes:
 - Ollama 0.40.15 and qwen3:8b were available for a local smoke test; full
   Docker end-to-end validation remains outstanding.
 ===============================================================================
+
+8. INTERVIEW DEEP-DIVE: HOW IT WORKS AND HOW TO EXPLAIN RESULTS
+===============================================================================
+
+Two-minute project walkthrough:
+"The project is an end-to-end process analytics application. A user uploads a
+purchase-to-pay CSV. The ETL layer maps source columns to case, activity,
+timestamp, and resource fields; normalizes activities and timestamps; records
+data-quality issues; and stores raw and cleaned events. The analytics layer
+groups events by case to calculate cycle time, completion, SLA, waiting time,
+and rework. PM4Py and our own event-log logic expose the observed paths and
+compare them with a configurable reference flow. A rules engine evaluates
+eight independently testable conditions against those computed metrics. The
+assistant classifies a question into a fixed intent, calls the existing
+analytics function, and passes its structured evidence to a local Ollama model
+for a short narrative. The reporting endpoints export filtered events and
+computed KPI/conformance reports. The important design choice is that metrics
+and case counts are calculated by backend services; the LLM is not given SQL
+access. The sample dataset is synthetic, so I report implementation and test
+results rather than claiming customer savings or production impact."
+
+8.1 Data ingestion and ETL
+--------------------------
+What goes in:
+- A CSV event log. Each event needs a case identifier, activity, and timestamp;
+  resource and other columns are optional.
+- Delimiters are detected from comma, semicolon, tab, or pipe samples. Column
+  headers are matched against known synonyms; if required columns are not
+  matched, the detector falls back to the first columns. A caller can supply a
+  column-mapping override.
+
+What happens to each row:
+1. The input row is retained in the raw-event table for auditability.
+2. The pipeline trims header/value whitespace and maps the required fields.
+3. Activity names normalize underscores and dashes to spaces, collapse
+   whitespace, and use title casing while preserving known acronyms such as PO,
+   PR, P2P, and USD.
+4. Timestamps support ISO-8601, common date formats, Unix seconds, and Unix
+   milliseconds. Timezone-aware values convert to UTC; naive timestamps are
+   interpreted as UTC. Unparseable timestamps are invalid.
+5. Validation rejects missing/invalid case IDs, missing/invalid activities,
+   and invalid timestamps. It records nonfatal duplicate and out-of-order
+   warnings as data-quality issues.
+6. Clean rows are bulk-written in batches of 5,000. The execution record tracks
+   received, valid, duplicate, invalid, missing, rejected, and loaded row counts.
+
+How duplicate and order checks work:
+- A duplicate signature is (case_id, normalized activity, UTC timestamp,
+  resource). When duplicate dropping is enabled, later matching rows are
+  retained in raw history and quality records but not loaded as clean events.
+- Out-of-order detection compares each input row's timestamp with the most
+  recent timestamp seen for that case. It flags a reversal; it does not reorder
+  the source row or reject it. Downstream analytics sort traces by timestamp.
+- The signature does not include every extra column. Therefore two records
+  identical on those four fields count as duplicates even if another attribute
+  differs; explain this if asked about the duplicate policy.
+
+Example from the attached small CSV:
+- A blank activity is a missing-required-field example.
+- The same requisition event appears twice with the same case, activity,
+  timestamp, and resource, matching the duplicate signature.
+- The approval row appears after a later requisition timestamp in file order,
+  so it illustrates the out-of-order warning.
+- This small example demonstrates validation only; it is not sufficient to
+  calculate representative process KPIs.
+
+How to describe the result:
+"The output is an analysis-ready cleaned event table plus preserved raw input,
+an ETL execution summary, and row-level quality findings. Batching bounds the
+write batch size; it is not a claim that every possible input is accepted."
+
+8.2 Operational metrics and their calculations
+-----------------------------------------------
+Case volume and completion:
+- Events are grouped by case ID. Case duration is the difference between the
+  earliest and latest timestamp in the selected event set:
+  duration_hours = (max(timestamp) - min(timestamp)) / 3,600.
+- A case is complete if it contains one of the configured terminal activity
+  names: Payment Completed, Payment Executed, or Invoice Paid.
+- completion_rate = completed_cases / total_cases. Incomplete means no
+  recognized completion event was found; it does not prove abandonment.
+
+Cycle time and percentiles:
+- The standard duration population uses completed cases when at least one
+  completed case exists. If none are complete, the service falls back to all
+  observed cases so it can still return descriptive durations.
+- Average = sum(duration_hours) / number of durations. Median, P75, P90, and
+  P95 use linear interpolation over the sorted durations. For percentile p, the
+  implementation computes k = (n - 1) * p, then interpolates between the values
+  at floor(k) and ceil(k).
+- SLA breach count uses a strict comparison: duration_hours > sla_hours.
+  Breach rate = breach count / the cycle-time duration population. The standard
+  SLA target is configurable; its default is 720 hours (30 days).
+- Date filters select event rows before case-level aggregations. If a case
+  crosses a selected date boundary, its measured duration can be truncated to
+  the events inside that window. State the filter window when presenting a
+  result.
+
+Activity waiting time:
+- Events are ordered within a case by timestamp and event ID. SQL LAG pairs
+  each event with its preceding event; the elapsed hours are attributed to the
+  current activity.
+- The service groups these transition durations by activity and computes
+  average, median, P90, min, max, total wait, and transition count. Negative
+  intervals are clamped to zero.
+- This is observed elapsed time between logged activities, not a pure measure
+  of staff handling time or queue time. Missing events and timestamp quality
+  affect the interpretation.
+- Bottleneck ranking normalizes each activity's average and median wait by the
+  highest corresponding value in the dataset. Its score is
+  normalized-average * 40 + normalized-median * 20 + rework-rate * 2,000 +
+  transition-SLA-breach-rate * 2,000. The transition SLA defaults to 48 hours
+  for analytics; recommendation evaluation supplies its configured approval
+  threshold. The score ranks activities; it is not an absolute business-loss
+  measurement.
+
+Rework:
+- SQL groups by case and activity and retains groups with more than one
+  execution. Repeated occurrences for one group = execution_count - 1.
+- A case is counted once in cases_with_rework even if several activities repeat.
+  rework_case_percentage = distinct cases with repeats / total cases.
+- Per-activity rework rate = cases repeating that activity / total cases.
+  Activities rank by affected-case count. This measures repetition, not the
+  reason for the repetition.
+
+Vendor, department, and spend summaries:
+- The service reads attributes attached to cleaned events and associates each
+  case with its first nonempty recognized vendor/department value and amount.
+- Vendor cycle time and SLA are computed from case durations; vendor SLA breach
+  rate = breached vendor cases / vendor cases. Department rework rate similarly
+  uses department cases as its denominator.
+- Spend is summed from recognized amount attributes, taking one amount per
+  case. These metrics are only as reliable as source attribute mapping and
+  currency consistency. Do not describe the spend field as a verified
+  accounting total without validating the source data/currency.
+
+8.3 Process discovery, variants, and conformance
+------------------------------------------------
+Directly-Follows Graph (DFG):
+- Each case trace is sorted by timestamp. Every adjacent activity pair creates
+  an edge, such as Requisition -> Approval.
+- Edge frequency is the number of observed transitions. Edge duration is the
+  elapsed time from the source event to the next event; the response reports
+  the average elapsed hours for that edge. Start/end activity counts are
+  counted once per case.
+- A DFG is an observed map of adjacent activities, not proof that one path is
+  mandatory or causally responsible for delay.
+
+Variants:
+- A variant is the ordered tuple of activity names for one case after
+  timestamp sorting. Cases with the same tuple share one variant.
+- variant_percentage = cases following that tuple / all analyzed cases * 100.
+  A variant is marked rare when it is below 3% of cases, or when it occurs once
+  in a dataset with more than five cases.
+- Long-trace outliers use a threshold of max(10 events, mean case length +
+  2 * sample standard deviations); the API returns up to 25 cases above it.
+  Rare or long does not automatically mean wrong; it is a review signal.
+
+Process model:
+- The process discovery endpoint asks PM4Py Inductive Miner to build a Petri
+  net from the case/activity/timestamp dataframe.
+- If PM4Py fails or is unavailable, the implementation builds a structural
+  Petri-net-like representation from the observed DFG and its start/end
+  activities. Describe this as a fallback visualization/model, not as an
+  equivalent inductive-miner result.
+
+Conformance:
+- Each case is timestamp-sorted and evaluated against the configurable
+  reference sequence:
+  Requisition -> Approval -> PO -> Goods Received -> Invoice Received ->
+  Invoice Verified -> Payment Completed.
+- Checks include missing approval before PO creation, invoice verification
+  before goods receipt, payment without prior invoice verification, repeated
+  approval, missing payment completion, out-of-order reference activities, and
+  activities outside the reference sequence.
+- Normalization standardizes case/spacing but does not necessarily translate
+  every business synonym. For example, "PO Created" and "Purchase Order
+  Created" may remain different labels. Before discussing conformance results,
+  verify the uploaded activity mapping against the configured reference names.
+- Conformance percentage = conformant cases / analyzed cases * 100.
+  Deviation breakdown counts distinct cases per deviation type, so one case
+  with multiple occurrences of the same type contributes once to that type.
+- The reported fitness is explicitly an approximation: start at 1, subtract
+  weighted deviation penalties divided by 2 * event_count, clamp to [0, 1], and
+  average case scores. HIGH deviations have penalty 1.5; other deviations have
+  penalty 1.0. Do not call this a full PM4Py token-replay score.
+
+8.4 Grounded recommendations: triggers, numbers, and limits
+-----------------------------------------------------------
+The engine computes shared analytics once, evaluates eight separate rule
+functions, removes rules that did not trigger, and sorts triggered findings by
+estimated_impact_score. Thresholds are request-configurable. The defaults are:
+
+Rule                   Measured condition                    Default trigger
+SKIP_APPROVAL          Cases with PO and no prior approval   > 0% of cases
+EARLY_INVOICE          Invoice verified before goods receipt > 0% of cases
+SKIP_VERIFICATION      Payment without prior invoice verify  > 0% of cases
+HIGH_REWORK            Cases with repeated activity          > 8% of cases
+APPROVAL_BOTTLENECK    Mean wait before Manager Approval     > 24 hours
+LOW_FPY                First-pass yield                      < 80%
+HIGH_ABANDONMENT       Cases without completion activity     > 5%
+SLA_BREACH             Measured cycle-time SLA breach rate   > 10%
+
+The cycle-time SLA baseline itself defaults to 720 hours. For rate-based rules,
+the comparison uses a fraction (for example 0.08 internally means 8%); display
+strings convert it to percent. A rule triggers only when the comparison is
+strictly beyond its threshold; equality does not trigger.
+
+How each rule's actual metric is produced:
+- SKIP_APPROVAL, EARLY_INVOICE, SKIP_VERIFICATION: take affected distinct case
+  counts from conformance deviation results, then divide by total analyzed
+  cases.
+- HIGH_REWORK: uses the overview rework case rate and count; the activity
+  analytics provide the most frequent repeated activity for evidence.
+- APPROVAL_BOTTLENECK: finds the Manager Approval item in bottleneck results
+  and uses its average preceding transition wait, plus distinct affected cases.
+- LOW_FPY: first-pass cases are cases that are conformant and have no repeated
+  activity. FPY = first-pass cases / all analyzed cases. Affected cases are the
+  remainder.
+- HIGH_ABANDONMENT: uses cases with no recognized payment-completion activity
+  divided by total cases. The rule name says "abandonment", but the evidence
+  only establishes incomplete in the event log; the system explicitly says
+  that it cannot tell abandoned work from in-progress or unlogged completion.
+- SLA_BREACH: counts durations over the configured SLA among the cycle-time
+  population. The breach-rate denominator is completed cases if any exist,
+  otherwise all cases; the displayed affected percentage may instead be
+  relative to all analyzed cases.
+
+Severity is rule-specific, not a learned prediction: approval/early-invoice
+findings become CRITICAL above 5%; rework is HIGH above 15%; approval delay is
+HIGH above 48 hours; FPY is HIGH below 60%; incomplete share is HIGH above 10%;
+SLA breach is HIGH above 20%; skipped verification is HIGH when triggered.
+Otherwise the corresponding triggered rules are HIGH or MEDIUM as implemented.
+
+Important explanation of "impact":
+- affected_case_count, metric value, threshold, and evidence are data-backed.
+- estimated_impact_score is a deterministic ranking heuristic using severity
+  weights (CRITICAL 100, HIGH 75, MEDIUM 40, LOW 15) and rule-specific rate,
+  threshold, or volume terms.
+- The implemented score equations differ by rule: skip-approval,
+  early-invoice, and skip-verification use
+  severity_weight * (rate * 100) + affected_cases * 0.1; rework, incomplete,
+  and SLA use severity_weight * (rate * 100) + affected_cases * 0.05; approval
+  bottleneck uses severity_weight * (observed_wait / configured_wait_threshold)
+  * 10; low FPY uses severity_weight * ((target_FPY - actual_FPY) * 100).
+- estimated_operational_impact is descriptive text populated with observed
+  counts, rates, and timings. It is not a dollar savings forecast or a causal
+  estimate. No ROI or saved-hours claim is calculated.
+
+Interview phrasing:
+"I separated rule evaluation from orchestration so each trigger can be tested
+with known metric inputs. A recommendation carries the measured value, baseline,
+case count, evidence, corrective action, and a heuristic priority score. The
+score helps sort findings; it is not a prediction of financial benefit."
+
+8.5 AI Process Assistant and grounding
+--------------------------------------
+Request flow:
+1. The API receives dataset ID, question, optional date range, and rule config.
+2. A deterministic keyword classifier maps supported phrases to one fixed
+   intent: bottleneck, vendor SLA, cycle time, rework, conformance, or
+   priorities. This is a finite router, not an LLM-generated SQL planner.
+3. The handler calls the corresponding analytics/conformance service; priorities
+   call the recommendations engine. Unsupported questions and empty results
+   return an explicit unavailable response without calling Ollama.
+4. The backend sends the question, intent, measured facts, configured
+   baselines, and recommendations to local Ollama (default qwen3:8b).
+5. The response has separate answer, measured_facts, configured_baselines, and
+   recommendations fields. The frontend shows the measured evidence and
+   recommendation records separately from narrative text.
+
+What the LLM may and may not do:
+- It may summarize the supplied evidence in natural language.
+- It has no database connection/tool and cannot execute user-generated SQL.
+- The prompt says not to add facts, metrics, vendors, causes, or business
+  outcomes. Output is rejected if it includes digits, currency/percent symbols,
+  or common number words, so exact numerical evidence remains in server-owned
+  fields.
+- Be precise in interviews: this is defense-in-depth, not a mathematical proof
+  that every qualitative sentence is true. The structured response is the
+  source of truth; generated prose is a constrained explanation. The local
+  smoke test with empty evidence returned an insufficient-evidence response.
+- Local hosting avoids sending this prompt to a hosted LLM provider, but the
+  assistant depends on Ollama being available and the configured model being
+  installed.
+
+8.6 Export and reporting
+------------------------
+- CSV: SQL filters CleanedEvent rows by dataset and inclusive start/end
+  timestamps, orders by case, timestamp, and event ID, and streams in batches
+  of 2,000. A metadata preamble records dataset and date-range context, followed
+  by the event-column header and records.
+- PDF: ReportLab renders dataset details, selected dates, UTC generation time,
+  overview/cycle-time KPIs, the top five bottlenecks, and conformance/deviation
+  summaries. Values come from the same analytics and conformance services as
+  the APIs.
+- JSON: includes report type, dataset metadata, selected filters, UTC timestamp,
+  overview and cycle-time KPI objects, top bottlenecks, active conformance
+  rules, and deviation breakdown.
+- The overview page's download controls pass the selected dataset and date
+  range, convert a date-only end selection to the end of that day, save the
+  returned file, and show API errors in the page.
+- Reports currently apply dataset and date filters; they do not apply the
+  header's department/vendor selections. State this scope if asked rather than
+  implying the export reflects filters it does not receive.
+
+8.7 Results, evidence, and limitations to state clearly
+--------------------------------------------------------
+What can be stated as project results:
+- The code implements a raw-to-clean event pipeline, computed analytics,
+  discovery/conformance, configurable recommendation rules, assistant APIs,
+  and downloadable reports.
+- The synthetic sample contains 100K+ events; it is a repeatable development
+  input, not a customer production dataset.
+- Phase 5 focused recommendation, assistant, and report tests passed: 28 tests.
+  The frontend TypeScript/Vite production build passed, with a large-chunk
+  advisory.
+
+What must not be claimed:
+- No measured production cycle-time reduction, cost savings, fraud prevention,
+  or customer adoption is established by this repository.
+- A high incomplete-case share is not proof of abandonment.
+- An activity wait is not automatically staff processing time or a proven root
+  cause.
+- The local LLM is not the source of numeric facts.
+- The Phase 5 full-suite run collected 84 tests: 62 passed, 8 failed, and 14
+  errored. Failures include Passlib 1.7.4 with installed bcrypt 5.0.0 (backend
+  self-test raises a password-length ValueError) and SQLite BigInteger
+  autoincrement IDs. Docker Compose integration could not run because the
+  Docker Desktop Linux engine was unavailable.
+
+8.8 Connect each resume bullet to implementation and results
+------------------------------------------------------------
+Resume bullet 1 - ETL and event data:
+- "How": delimiters and columns are detected/mapped; fields are normalized and
+  validated; raw input and issue records are preserved; cleaned rows are
+  written in batches of 5,000.
+- "Result": the design produces analysis-ready event rows and an ETL audit trail
+  with row counts and issue types. Phase 5 measured the 102K-row synthetic
+  sample using an in-memory SQLite harness with a SQLite-only BigInteger type
+  compilation override. This is a local baseline, not a PostgreSQL throughput
+  or production success claim.
+
+Resume bullet 2 - process discovery and analytics:
+- "How": timestamps create ordered case traces; adjacent events produce DFG
+  frequencies and durations; identical ordered traces form variants;
+  SQL/Python services calculate case and activity metrics; conformance rules
+  compare each trace to the reference flow.
+- "Result": the platform exposes computed durations, rates, paths, bottlenecks,
+  and case-level deviations for investigation. It does not by itself prove why
+  a delay occurred or quantify an improvement after a change.
+
+Resume bullet 3 - API, assistant, and recommendations:
+- "How": FastAPI exposes typed endpoints; the recommendation engine runs eight
+  configurable rules; the assistant maps keywords to fixed analytics services
+  and sends structured evidence to local Ollama for a concise narrative.
+- "Result": a user can query supported process questions and see machine-
+  calculated facts/recommendations separately from text. The model does not
+  calculate or retrieve KPI values.
+
+Phase 4 - export and reporting:
+- "How": filtered event queries stream to CSV; existing analytics/conformance
+  services supply PDF/JSON values; reports add dataset, date filters, and
+  generation metadata.
+- "Result": users can save event data, KPI summaries, and conformance audit
+  evidence from the dashboard. Current report filters cover dataset/date, not
+  the header's vendor/department selections.
+
+Why these technologies:
+- FastAPI/Pydantic: typed HTTP contracts and request validation.
+- SQLAlchemy/PostgreSQL: persistent event records, dataset isolation, and
+  database queries; SQLite is used for many tests.
+- SQL plus Python: SQL extracts/groupings and Python computes/interprets
+  percentiles, rates, and rule findings.
+- PM4Py: process-event-log tooling and Inductive Miner discovery; custom
+  analytics remain explicit and testable.
+- React/TypeScript: dashboard and assistant UI, including report downloads.
+- Ollama: local text generation. It is a presentation layer over backend
+  evidence, not the analytics engine.
+- pytest/TestClient: rule, service, and endpoint behavior checks. Docker
+  Compose is configured, but full Docker end-to-end verification is outstanding.
+
+8.9 Common interview questions
+------------------------------
+Q: How do you know the recommendations are grounded?
+A: Each rule receives typed analytics/conformance outputs from the database-backed
+   services. It returns the actual metric, comparison threshold, affected case
+   count, and evidence. The rules do not ask the LLM to calculate values.
+
+Q: Why use both PM4Py and custom SQL/Python?
+A: PM4Py provides process discovery and event-log tooling. SQL/Python provides
+   explicit, testable business metrics such as case durations, transition
+   delays, repeated activities, and configurable threshold checks. I can
+   explain where each number came from instead of treating a discovered graph
+   as a KPI calculation.
+
+Q: How would you validate a surprising result?
+A: Check the selected dataset/date window; inspect the case/event rows and
+   source columns; verify normalization and duplicate decisions; compare the
+   metric denominator and activity mapping; then inspect the per-case evidence
+   or deviation records. For an assistant answer, use measured_facts and the
+   API output as authority, not the generated sentence.
+
+Q: What was the main engineering challenge?
+A: Keeping heterogeneous event data usable without losing auditability. The
+   design preserves raw rows, records quality issues, normalizes required
+   fields, and bounds ETL writes in batches. The same grounding principle
+   carries through the metrics, recommendation engine, assistant, and reports.
+
+Q: What would you improve next?
+A: Resolve the existing test-environment issues and complete Docker
+   end-to-end validation, add broader report-filter support (including
+   dimensions), and improve model-response validation beyond numeric claims
+   before treating natural-language text as anything more than a summary.
+===============================================================================
+
+9. PHASE 5 - TESTING AND PERFORMANCE BASELINE
+===============================================================================
+Benchmark setup and interpretation:
+- Host: Windows 11, Python 3.14.2. Dataset: data/sample/p2p_100k_events.csv,
+  102,000 event rows, 11,195,828 bytes.
+- The benchmark used an in-memory SQLite database and TestClient, not
+  PostgreSQL, Uvicorn over a network, or Docker. Since SQLite does not treat
+  the model's BigInteger primary keys as autoincrementing INTEGER keys, the
+  one-off benchmark process compiled BigInteger as INTEGER for SQLite. No
+  repository code was changed for this workaround.
+- This establishes a repeatable local baseline only. It must not be used as a
+  Postgres or production capacity claim. No optimizations were made.
+- API measurements exclude one warm-up request; ETL times are wall-clock,
+  include the complete pipeline, and have three measured runs. Percentiles use
+  linear interpolation. Small sample sizes make p95/p99 indicative, not
+  stable tail guarantees.
+
+ETL ingestion:
+- The actual CSV had 102,000 rows. The benchmark preserved 102,000 raw rows and
+  loaded 101,150 cleaned rows across 14,493 cases.
+- Three end-to-end pipeline wall times were 10.004 s, 9.946 s, and 9.832 s.
+  Median total ingestion time (p50): 9.946 s.
+- Per-run throughput was 10,195.65, 10,255.20, and 10,374.02 events/s; median
+  throughput: 10,255.20 events/s.
+- ETL p95/p99 are intentionally not reported: three runs are insufficient to
+  characterize tail latency.
+
+API, discovery, and database query latency:
+
+Operation                              Samples    p50        p95        p99
+Analytics overview                     10         1086.50ms  1160.29ms  1168.32ms
+Analytics cycle time                   10          231.31ms   263.94ms   268.05ms
+Analytics bottlenecks                  10         1819.53ms  1941.22ms  1942.67ms
+Recommendation generation endpoint    10         4663.29ms  4928.34ms  5048.66ms
+DB case-duration GROUP BY query        20          210.46ms   243.19ms   250.75ms
+DB rework GROUP BY query               20          132.58ms   145.69ms   148.12ms
+
+- Process discovery API (PM4Py Inductive Miner): 3 measured runs; p50
+  1289.88 ms, range 1284.49-1386.03 ms. p95/p99 are omitted because three
+  samples do not meaningfully measure tail latency. The response contained
+  42 places and 7 transitions.
+- These are in-process TestClient response times on SQLite. The recommendation
+  endpoint includes several analytics/conformance computations; the AI text
+  generation endpoint was not included in this latency benchmark.
+- The database-query timings cover the repository query helper end to end,
+  including SQLite execution, row fetching, and Python result conversion; they
+  are not isolated server-side SQL execution times.
+- The p99 values from ten API samples are empirical and effectively near the
+  sample maximum; they are not a reliable service-level objective.
+
+Memory during ETL:
+- Windows process memory was sampled every 100 ms using GetProcessMemoryInfo.
+- Across the three runs, the maximum sampled working set was 291.09 MB and
+  maximum private bytes were 277.72 MB. The first run began at 97.94 MB working
+  set; later runs began higher because the in-memory SQLite database retained
+  its loaded tables. These are whole-process peaks, not incremental ETL-only
+  allocations and not a PostgreSQL-server memory measurement.
+
+Validation status:
+- Focused Phase 5 tests: recommendation engine, assistant endpoints, and export
+  endpoints: 28 passed.
+- Full backend suite: 84 collected, 62 passed, 8 failed, 14 errors. The test
+  runner must be launched with both repository root and backend on PYTHONPATH
+  so the data.sample generator imports correctly.
+- Failure classes: Passlib/bcrypt 5.0.0 compatibility during password hashing,
+  plus SQLite BigInteger autoincrement behavior in ETL and dependent fixtures.
+- Frontend production build: passed (2,126 modules); Vite emitted a warning
+  that the minified JavaScript chunk exceeds 500 kB.
+- At the initial Phase 5 run, Compose integration could not run because the
+  Docker Desktop Linux engine was unavailable. A later manual Compose smoke
+  test is recorded in Section 11; it is not a full automated integration suite.
+
+Baseline conclusion:
+"On the local Windows/Python/SQLite harness, the 102K-row sample completed ETL
+in a median of about ten seconds, and the measured API/discovery/query latencies
+are recorded above. These results identify where a later optimization might be
+worth investigating; they are not comparable to PostgreSQL or production
+traffic. I established this baseline without optimizing the implementation."
+===============================================================================
+
+10. INTERVIEW DEMO RUNBOOK AND CHANGE-IMPACT ANSWERS
+===============================================================================
+
+10.1 Before the interview
+-------------------------
+Do a rehearsal on the same laptop/network you will use:
+- Have Docker Desktop running if using Compose. The Compose backend runs
+  Alembic migrations and the API; the frontend runs on port 3000 and the API
+  on port 8000.
+- Ensure a private root .env exists and has valid local PostgreSQL settings,
+  POSTGRES_USER/PASSWORD/DB, and a long random SECRET_KEY. Never show, paste,
+  or commit .env contents. Compose configures the backend to use
+  http://host.docker.internal:11434 for Ollama on Windows; ensure Ollama is
+  running and qwen3:8b is installed. For a backend running directly on
+  Windows, localhost:11434 is appropriate.
+- Inside Compose, DATABASE_URL must use the Postgres service host "postgres",
+  not "localhost". This workspace's .env is configured for localhost, so use
+  the private shell override in the next section when starting Compose; it
+  changes only the current PowerShell process and does not print or edit the
+  credentials.
+- If demonstrating the assistant, start Ollama and verify qwen3:8b is already
+  installed before the call. If Ollama is unavailable, skip the live LLM
+  narrative and demonstrate the structured API facts/recommendations instead.
+- Confirm the selected sample file exists:
+  data\sample\p2p_100k_events.csv (102,000 event rows). Allow for upload and
+  processing time; the measured ~10-second ETL below was on the local in-memory
+  SQLite benchmark harness, not a promise for the Compose/PostgreSQL stack.
+- Check that no other process is occupying ports 3000, 5432, or 8000.
+
+10.2 Start the application on Windows
+--------------------------------------
+Recommended demo path - Docker Compose, from the repository root in PowerShell:
+
+    if (-not (Test-Path '.env')) { Copy-Item '.env.example' '.env' }
+    # Configure .env privately first; do not print it or commit it.
+    $line = Get-Content '.env' | Where-Object { $_ -match '^\s*DATABASE_URL\s*=' } | Select-Object -First 1
+    $databaseUrl = ($line -split '=', 2)[1].Trim().Trim('"').Trim("'")
+    $env:DATABASE_URL = $databaseUrl -replace '@localhost(?=[:/])', '@postgres'
+    docker compose up --build -d
+    docker compose ps
+
+Wait for PostgreSQL, migrations, backend, and frontend to become ready. Open:
+- Frontend: http://localhost:3000
+- Swagger/API docs: http://localhost:8000/docs
+- Health check: http://localhost:8000/api/v1/health
+
+If running services directly instead of Compose:
+- Start PostgreSQL first and ensure DATABASE_URL points to it.
+- Use Python 3.11 to align with backend/Dockerfile, then in a backend terminal:
+
+    Set-Location backend
+    py -3.11 -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install -r requirements.txt
+    # Configure the backend's environment privately; ensure PostgreSQL is up.
+    alembic upgrade head
+    python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+
+- In a second terminal:
+
+    Set-Location frontend
+    npm ci
+    npm run dev
+
+Vite listens on port 3000. In Docker, its proxy target is the backend service
+(http://backend:8000); direct local Vite defaults to localhost:8000. Do not
+start a second backend if Compose is already running one.
+
+Current-environment caution:
+- Compose was later started and smoke-tested in this workspace (Section 11).
+  Rehearse this launch path before the interview.
+- This workspace's full test run exposed Passlib 1.7.4 with bcrypt 5.0.0
+  failing during password hashing. Verify registration/login before making
+  authentication part of the live demo. The full-suite status is 62 passed,
+  8 failed, 14 errors, not "all tests pass."
+
+10.3 A clear 4-5 minute live demo
+---------------------------------
+1. Start with the problem and data: inconsistent purchase-to-pay events make
+   actual process flow and delays hard to see. State that the included dataset
+   is synthetic.
+2. Show dataset upload and ETL. Select the CSV, confirm detected/mapped columns,
+   process it, then show row counts and data-quality findings. Explain that
+   raw rows are retained and rejected/duplicate rows have reasons.
+3. Show the overview and one analytics page. Explain the denominator and date
+   window before quoting any metric. Use a bottleneck or cycle-time view to
+   distinguish observed waiting from proven cause.
+4. Open process discovery/variants and conformance. Point to a specific
+   observed path or deviation and describe it as a trace finding, not a
+   business outcome.
+5. Open recommendations. Pick one result and point out its measured value,
+   configured threshold, affected case count, evidence, and action. Clarify
+   that the priority score is heuristic, not financial savings.
+6. Ask the assistant a supported question, for example "What is our biggest
+   bottleneck?" Explain that backend services retrieve structured facts and
+   Ollama only phrases them; show measured facts separately from prose.
+7. Download CSV, PDF, or JSON and show dataset/filter/timestamp metadata.
+   Current report filters include dataset/date, not vendor/department filters.
+
+Interview-ready narration:
+"I'll show one case from ingestion through a report. First I validate and
+normalize the event log. Then I use the same cleaned events for case KPIs,
+process discovery, and conformance. The rules engine compares those measured
+results with configurable thresholds. Finally, the assistant and reports
+present the evidence. This demonstrates the implemented workflow; the data is
+synthetic, and I do not claim customer savings or production impact."
+
+Do not make the full test suite the live demo. Run checks before the call and
+show the actual output/status. Be transparent about the known failing tests.
+
+10.4 Commands to verify before the call
+---------------------------------------
+From the repository root in PowerShell, run the focused backend tests:
+
+    $root = (Get-Location).Path
+    $env:PYTHONPATH = $root + ';' + (Join-Path $root 'backend')
+    python -m pytest backend\tests\test_recommendations.py backend\tests\test_ai_assistant.py backend\tests\test_reports.py -q
+
+The latest run of this focused set passed 28 tests. Run the full backend suite
+separately to see the current whole-suite status:
+
+    python -m pytest backend\tests -q
+
+The latest full run collected 84 tests and reported 62 passed, 8 failed, and
+14 errors. The observed blockers include Passlib/bcrypt compatibility and
+SQLite BigInteger autoincrement behavior.
+
+Build the frontend in another PowerShell terminal:
+
+    Set-Location frontend
+    npm ci
+    npm run build
+
+The latest production build passed; Vite reported that the minified JS chunk
+is over its 500 kB advisory threshold.
+
+10.5 If the input data or requirements change, where to work
+------------------------------------------------------------
+Change request                              Start here
+New rows, same CSV schema                   Upload/process; no code change
+Different column headers/delimiter         ETL mapping override or
+                                            backend/app/etl/detector.py
+New source activity/timestamp formats       backend/app/etl/normalizer.py
+Validation, duplicate, order policy         backend/app/etl/validator.py and
+                                            backend/app/etl/pipeline.py
+Cycle-time/rework/wait/SLA formula          backend/app/analytics/queries.py
+                                            and backend/app/analytics/service.py
+Reference path or deviation definition      backend/app/conformance/rules.py
+                                            and backend/app/conformance/engine.py
+Recommendation default/threshold/action     backend/app/schemas/ai.py and
+                                            backend/app/ai/rules.py
+New assistant question/intent               backend/app/ai/assistant.py;
+                                            call an analytics service, not SQL
+LLM host/model or prompt behavior            backend/app/core/config.py and
+                                            backend/app/ai/llm.py; environment
+                                            variables hold deployment settings
+API request/response contract               backend/app/schemas/ and the
+                                            matching backend/app/api endpoint
+Report contents/filter behavior              backend/app/api/v1/endpoints/reports.py
+Frontend screen/download behavior            frontend/src/pages/ and
+                                            frontend/src/api/
+Persistent table or column change            backend/app/models/ and a new
+                                            backend/alembic/ migration
+
+Keep the source of each calculation in the backend analytics service. Update
+its focused tests and any dependent consumers (recommendation rules, assistant
+facts, reports, and API schemas) when the metric definition changes. Do not
+reimplement a KPI independently in the frontend or ask the LLM to calculate it.
+
+10.6 Answers to "what if something changes?"
+--------------------------------------------
+Q: What if we receive a new month's data with the same schema?
+A: I upload it as a new dataset and process it. The data values changing is a
+   normal ingestion case; no code change is needed. I compare datasets only
+   after confirming the same activity mapping, time window, and KPI definitions.
+
+Q: What if the source renames "Case ID" to "Trace Number"?
+A: I first use the upload's column mapping override. If that source name should
+   be supported automatically for everyone, I add it as a detector synonym
+   and a focused mapping test. I would then process a sample and inspect the
+   ETL quality report before trusting its KPIs.
+
+Q: What if the business changes what a completed case means?
+A: I update the canonical completion activities and dependent analytics and
+   conformance rules, then add tests for completed and incomplete traces. I
+   check recommendations, assistant facts, and reports because their
+   denominators depend on that definition.
+
+Q: What if management changes the SLA or recommendation threshold?
+A: The rules already accept configurable thresholds. I would set the approved
+   value through the request/configuration path; if the default policy changes,
+   I would update the schema default and its tests. I would not modify the
+   computed cycle time just to change a policy threshold.
+
+Q: What if an assistant question is not understood?
+A: I add a supported intent phrase and route it to an existing or new typed
+   analytics service, then add classifier and endpoint tests. If the metric is
+   new, I implement and test the metric first. The LLM does not get arbitrary
+   SQL access.
+
+Q: How do you debug a KPI that changes unexpectedly?
+A: Confirm the dataset and date filters, inspect the detected column mapping
+   and ETL quality issues, trace the case events and normalization, verify the
+   query denominator/formula, and add a regression test for the case. Then
+   check every consumer of that metric before describing it to management.
+===============================================================================
+
+11. DOCKER COMPOSE SMOKE TEST AND CURRENT DEMO DATA
+===============================================================================
+Container startup findings:
+- Docker Desktop became available after the initial Phase 5 run. Compose
+  configuration validated and the Postgres, backend, and frontend containers
+  started.
+- Fixed two issues required for this stack: the projects DELETE endpoint now
+  explicitly returns a bodyless 204 Response (compatible with the pinned
+  FastAPI version), and the Vite API proxy target is configurable. Compose sets
+  VITE_API_PROXY_TARGET=http://backend:8000; local Vite defaults to
+  http://localhost:8000.
+- Compose now defaults the backend's OLLAMA_HOST to
+  http://host.docker.internal:11434; the root .env can override this value.
+  The original localhost default pointed to the backend container itself.
+  Verified the Windows Ollama endpoint and container-to-host endpoint both
+  returned HTTP 200, with qwen3:8b available.
+- Qwen sometimes included a numeric claim in its narrative, which the
+  anti-fabrication validator correctly rejected. The assistant now returns the
+  independently computed facts with a clear fallback message rather than
+  dropping the full response. A live "what is cycle time" API request returned
+  HTTP 200 with the measured 219.85-hour average. A greeting now returns the
+  supported-question suggestions without calling Ollama.
+- The root .env was not modified. For this running instance only,
+  DATABASE_URL was changed in the launching PowerShell process from host
+  localhost to Compose service host postgres. Repeat that override when
+  restarting this stack, or privately set the .env DATABASE_URL host to
+  postgres for Compose use. For direct Windows backend use, the host is
+  localhost.
+
+Verified checks:
+- PostgreSQL container reported healthy; backend
+  http://localhost:8000/api/v1/health returned HTTP 200.
+- Dataset listing returned HTTP 200 both from the backend API and through the
+  frontend proxy at http://localhost:3000/api/datasets.
+- Browser loaded the Overview Dashboard with an active processed dataset and
+  populated KPI cards. The local Compose stack was left running.
+- Earlier focused recommendation, assistant, and report tests: 28 passed.
+  After the assistant fallback/greeting changes, all 14 assistant tests passed.
+  Frontend npm run build passed. Full-suite status remains 62 passed,
+  8 failed, 14 errors as described in Section 9.
+
+Synthetic demo dataset uploaded into the current Compose database:
+- Name: Interview Demo P2P (Synthetic).
+- ETL processed 102,000 input rows, preserved 102,000 raw records, and loaded
+  101,150 cleaned records. The API reported 850 rejected rows and an ETL time
+  of 26.022 seconds in this single Compose/PostgreSQL run. This is one local
+  observation, not a percentile or production throughput claim.
+- Computed overview: 14,493 cases, 14,448 completed, 45 incomplete,
+  219.85-hour average cycle time, and 730 cases with repeated activities
+  (5.04%). These are values for the synthetic dataset and current filters.
+
+Open now:
+- Frontend/dashboard: http://localhost:3000
+- API docs: http://localhost:8000/docs
+- Health: http://localhost:8000/api/v1/health
+
+The demo data is stored in Compose named volumes. Use "docker compose down"
+without "-v" if you need to stop the stack but retain the data. Avoid
+"docker compose down -v" unless you intentionally want to delete the Postgres
+and uploaded-file volumes.
+===============================================================================
